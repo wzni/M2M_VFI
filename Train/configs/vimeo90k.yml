@@ -13,6 +13,8 @@ training:
   train_iters: 900000
   batch_size: 12
   val_interval: 6000
+  ckpt_interval: 5000
+  resume: ''
   optimizer:
       name: AdamW
       lr0: 1.0e-4
@@ -23,4 +25,3 @@ training:
   loss:
       name: [char, ter]
       weights: [1., 1.]
-  resume: 

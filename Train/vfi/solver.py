@@ -8,18 +8,33 @@ import numpy as np
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 class Solver:
-    def __init__(self, model, optimizer=None, loss=None, local_rank=-1):
+    def __init__(self, model, optimizer=None, loss=None, local_rank=-1, use_ddp=True):
         super(Solver, self).__init__()
     
         self.local_rank = local_rank
+        self.use_ddp = use_ddp
 
         self.netNetwork = model  
         self.netNetwork.to(device)
-        self.netNetwork = DDP(self.netNetwork, device_ids=[self.local_rank], output_device=self.local_rank,find_unused_parameters=False)
+        if use_ddp:
+            self.netNetwork = DDP(self.netNetwork, device_ids=[self.local_rank], output_device=self.local_rank, find_unused_parameters=False)
+        #end
 
 
         self.optimG = optimizer
         self.losses = loss
+    #end
+
+    def _model_state(self):
+        return self.netNetwork.module.state_dict() if self.use_ddp else self.netNetwork.state_dict()
+    #end
+
+    def _load_model_state(self, state):
+        if self.use_ddp:
+            self.netNetwork.module.load_state_dict(state)
+        else:
+            self.netNetwork.load_state_dict(state)
+        #end
     #end
 
     def update(self, im0, im1, gt, step=0, t_step=0, training=True, fltTimes=[0.5]):
@@ -69,7 +84,7 @@ class Solver:
     def save_model(self, path, rank, bestflag=False):
         if rank == 0:
 
-            torch.save(self.netNetwork.module.state_dict(), '{}/model.pkl'.format(path))
+            torch.save(self._model_state(), '{}/model.pkl'.format(path))
 
             with zipfile.ZipFile('{}/code.zip'.format(path), 'w', zipfile.ZIP_STORED) as objZip:
                 for strFile in sorted(glob.glob('./vfi/*')):
@@ -78,21 +93,55 @@ class Solver:
             #end
 
             if bestflag:
-                torch.save(self.netNetwork.module.state_dict(), '{}/model_best.pkl'.format(path))
+                torch.save(self._model_state(), '{}/model_best.pkl'.format(path))
             #end
         #end
     #end
     
  
     def load_model(self, path, bestflag=False, rank=0):
-        if rank <= 0:
-            if bestflag:
-                state = torch.load(path+ '/model_best.pkl')
-            else:
-                state = torch.load(path+ '/model.pkl')
-            #end
+        load_path = path + '/model_best.pkl' if bestflag else path + '/model.pkl'
+        map_loc = torch.device('cuda', self.local_rank) if torch.cuda.is_available() else torch.device('cpu')
+        state = torch.load(load_path, map_location=map_loc)
+        self._load_model_state(state)
+    #end
 
-            self.netNetwork.load_state_dict(state) if hasattr(self.netNetwork, 'module') == False else self.netNetwork.module.load_state_dict(state)
+    def save_training_checkpoint(self, ckpt_path, rank, step, val_psnr, rng_states=None):
+        if rank != 0:
+            return
+        payload = {
+            'step': step,
+            'val_psnr': float(val_psnr),
+            'model': self._model_state(),
+            'optimizer': self.optimG.optim.state_dict(),
+            'optimizer_it': int(self.optimG.it),
+        }
+        if rng_states is not None:
+            payload['rng'] = rng_states
         #end
+        torch.save(payload, ckpt_path)
+    #end
+
+    def load_training_checkpoint(self, ckpt_path, rank):
+        map_loc = torch.device('cuda', self.local_rank) if torch.cuda.is_available() else torch.device('cpu')
+        ckpt = torch.load(ckpt_path, map_location=map_loc)
+        self._load_model_state(ckpt['model'])
+        self.optimG.optim.load_state_dict(ckpt['optimizer'])
+        self.optimG.it = int(ckpt['optimizer_it'])
+        rng = ckpt.get('rng')
+        if rng is not None:
+            import random
+            random.setstate(rng['python'])
+            np.random.set_state(rng['numpy'])
+            torch_rng = rng['torch']
+            if torch_rng.device.type != 'cpu':
+                torch_rng = torch_rng.cpu()
+            #end
+            torch.set_rng_state(torch_rng)
+            if rng.get('cuda') is not None and torch.cuda.is_available():
+                torch.cuda.set_rng_state_all(rng['cuda'])
+            #end
+        #end
+        return int(ckpt['step']), float(ckpt['val_psnr'])
     #end
 #end
