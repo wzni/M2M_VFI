@@ -1,0 +1,72 @@
+#version 310 es
+
+// -----------------------------------------------------------------------------
+// Step 1 — forward splat（1 组光流 / 每组一次贡献）
+//
+// 约定：对每个源像素 gid，在中间帧位置的 dst = gid + floorFlow（像素坐标，与 Python 对齐时用同一取整）。
+//       颜色 = clamp01(im0.rgb + im1.rgb) 后转成定点，三张 R32UI 做 imageAtomicAdd。
+//
+// 【必须】三张 image 的尺寸 = 中间帧画布大小；清零可在上一 pass cpu/clear /
+// fullscreen zero / dispatch 清零。
+//
+// 【必须】GLES 只允许有限几种格式做图像原子加法；此处用 binding 6/7/8 的 r32ui。
+//
+// uniforms:
+//   u_in_size — 两张输入与四向流网格尺寸（同源像素）
+//   u_out_size — 输出画布
+// -----------------------------------------------------------------------------
+precision highp float;
+precision highp int;
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D u_im0;
+layout(binding = 1) uniform sampler2D u_im1;
+layout(binding = 4) uniform sampler2D u_flow0; // RG = (dx0, dy0) 像素，未缩放
+
+layout(location = 0) uniform ivec2 u_in_size;
+layout(location = 1) uniform ivec2 u_out_size;
+
+layout(binding = 6, r32ui) uniform highp coherent uimage2D u_acc_r;
+layout(binding = 7, r32ui) uniform highp coherent uimage2D u_acc_g;
+layout(binding = 8, r32ui) uniform highp coherent uimage2D u_acc_b;
+
+// Q20：每分量 [0,1] -> [0, 1<<20)；便于验证也便于之后归一
+const float kScale = float(1 << 20);
+const uint UMAX = uint(4294967295u - (1u << 8)); // 留点头避免溢出告警（按需收紧）
+
+vec2 invSize(ivec2 sz) {
+    return 1.0 / vec2(float(max(sz.x, 1)), float(max(sz.y, 1)));
+}
+
+uint clamp_u32(float x) {
+    float c = clamp(x, 0.0, float(UMAX));
+    return uint(trunc(c + 0.5));
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= u_in_size.x || gid.y >= u_in_size.y) {
+        return;
+    }
+
+    vec2 inv = invSize(u_in_size);
+    vec2 uv = (vec2(gid) + 0.5) * inv;
+
+    vec2 ofs = textureLod(u_flow0, uv, 0.0).xy;
+
+    vec3 rgb = textureLod(u_im0, uv, 0.0).rgb + textureLod(u_im1, uv, 0.0).rgb;
+
+    rgb = clamp(rgb, 0.0, 1.0);
+
+    vec3 q = rgb * kScale;
+
+    ivec2 dst = gid + ivec2(ivec2(round(ofs)));
+    if (dst.x < 0 || dst.y < 0 || dst.x >= u_out_size.x || dst.y >= u_out_size.y) {
+        return;
+    }
+
+    imageAtomicAdd(u_acc_r, dst, clamp_u32(q.r));
+    imageAtomicAdd(u_acc_g, dst, clamp_u32(q.g));
+    imageAtomicAdd(u_acc_b, dst, clamp_u32(q.b));
+}

@@ -1,0 +1,77 @@
+#version 310 es
+
+// -----------------------------------------------------------------------------
+// Step 3 — forward splat：每个源点对 **四个** destination 像素各累加
+// （对应「每张图像素上四组对应光流」的最小写法：四张 RG flow 纹理）
+//
+// 若四组是来自「两图 × 两子流」，可在样本侧先 pack 进四张贴图或合并为 RG32UI / SSBO，
+// 本文件保持最直观的四条独立 RG 采样。
+// -----------------------------------------------------------------------------
+precision highp float;
+precision highp int;
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D u_im0;
+layout(binding = 1) uniform sampler2D u_im1;
+// 与工程中 m2m 的 sampler slot 区分开，独占 10–13
+layout(binding = 10) uniform sampler2D u_flow_0;
+layout(binding = 11) uniform sampler2D u_flow_1;
+layout(binding = 12) uniform sampler2D u_flow_2;
+layout(binding = 13) uniform sampler2D u_flow_3;
+
+layout(location = 0) uniform ivec2 u_in_size;
+layout(location = 1) uniform ivec2 u_out_size;
+
+layout(binding = 6, r32ui) uniform highp coherent uimage2D u_acc_r;
+layout(binding = 7, r32ui) uniform highp coherent uimage2D u_acc_g;
+layout(binding = 8, r32ui) uniform highp coherent uimage2D u_acc_b;
+
+const float kScale = float(1 << 20);
+
+vec2 invSize(ivec2 sz) {
+    return 1.0 / vec2(float(max(sz.x, 1)), float(max(sz.y, 1)));
+}
+
+const uint UACC_MAX = uint(4294967295u - (1u << 8));
+
+uint clamp_u32(float x) {
+    float c = clamp(x, 0.0, float(UACC_MAX));
+    return uint(trunc(c + 0.5));
+}
+
+void splat_rgb(ivec2 dst, vec3 rgb) {
+    vec3 q = clamp(rgb, 0.0, 1.0) * kScale;
+    imageAtomicAdd(u_acc_r, dst, clamp_u32(q.r));
+    imageAtomicAdd(u_acc_g, dst, clamp_u32(q.g));
+    imageAtomicAdd(u_acc_b, dst, clamp_u32(q.b));
+}
+
+void maybe_splat(vec2 ofs, vec3 rgb, ivec2 gid) {
+    ivec2 dst = gid + ivec2(ivec2(round(ofs)));
+    if (dst.x < 0 || dst.y < 0 || dst.x >= u_out_size.x || dst.y >= u_out_size.y) {
+        return;
+    }
+    splat_rgb(dst, rgb);
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= u_in_size.x || gid.y >= u_in_size.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + 0.5) * invSize(u_in_size);
+
+    vec3 rgb = textureLod(u_im0, uv, 0.0).rgb + textureLod(u_im1, uv, 0.0).rgb;
+
+    vec2 o0 = textureLod(u_flow_0, uv, 0.0).xy;
+    vec2 o1 = textureLod(u_flow_1, uv, 0.0).xy;
+    vec2 o2 = textureLod(u_flow_2, uv, 0.0).xy;
+    vec2 o3 = textureLod(u_flow_3, uv, 0.0).xy;
+
+    maybe_splat(o0, rgb, gid);
+    maybe_splat(o1, rgb, gid);
+    maybe_splat(o2, rgb, gid);
+    maybe_splat(o3, rgb, gid);
+}

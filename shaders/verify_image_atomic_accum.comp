@@ -1,0 +1,41 @@
+#version 310 es
+
+// ---------------------------------------------------------------------------
+// 使用 **浮点** image2D（R32F）在像素 (0,0) 做累加验证。
+//
+// 重要（GLES 3.1）：
+// - `imageAtomicAdd` 仅支持 **整数** image（如 r32ui），**不支持** `r32f` image。
+// - 多线程对同一 `r32f` texel 做 imageLoad→加→imageStore **无原子保证**，会数据竞争。
+// 因此本文件仅让 **gl_GlobalInvocationID==(0,0,0)** 执行循环，在 CPU 传
+//   u_total_adds = dispatch_x * dispatch_y * local_x * local_y，
+// 与「全体线程各加一次 0.1」在数学上等价，且结果可校验。
+//
+// 若你后续 forward splat 要多线程写同一像素，请继续用三张 r32ui + imageAtomicAdd（定点），
+// 再单独 pass 把累积量化值转回 float 纹理；不要把多线程 float RMW 当作原子加法。
+//
+// C++：GL_R32F，glBindImageTexture(..., GL_READ_WRITE, GL_R32F)。
+// ---------------------------------------------------------------------------
+
+precision highp float;
+precision highp int;
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(r32f, binding = 0) uniform highp coherent image2D u_accum;
+
+// 累加次数 = 与「每个线程各贡献一次 0.1」等效的总次数（例如 48*22*8*8）
+layout(location = 0) uniform uint u_total_adds;
+
+void main() {
+    if (gl_GlobalInvocationID.x != 0u || gl_GlobalInvocationID.y != 0u ||
+        gl_GlobalInvocationID.z != 0u) {
+        return;
+    }
+
+    float s = imageLoad(u_accum, ivec2(0, 0)).r;
+    const float kInc = 0.1;
+    for (uint i = 0u; i < u_total_adds; ++i) {
+        s += kInc;
+    }
+    imageStore(u_accum, ivec2(0, 0), vec4(s, 0.0, 0.0, 0.0));
+}

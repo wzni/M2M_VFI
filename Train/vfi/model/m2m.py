@@ -33,6 +33,87 @@ def forwarp_mframe_mask(tenIn1, tenFlow1, t1, tenIn2, tenFlow2, t2, tenMetric1=N
     return tenOut/tenNormalize, tenNormalize<0.00001
 #end
 
+
+def _invert_forward_flow_batched(tenFlow, inverse_iters):
+    """Approximate inverse of forward flow (source grid pixels -> intermediate); matches GLES gather."""
+    N, _, H, W = tenFlow.shape
+    dtype, device = tenFlow.dtype, tenFlow.device
+    yy, xx = torch.meshgrid(
+        torch.arange(H, device=device, dtype=dtype),
+        torch.arange(W, device=device, dtype=dtype),
+        indexing='ij',
+    )
+    dst_x = xx.unsqueeze(0).expand(N, -1, -1)
+    dst_y = yy.unsqueeze(0).expand(N, -1, -1)
+    s_x = dst_x.clone()
+    s_y = dst_y.clone()
+    for _ in range(inverse_iters):
+        grid_x = 2.0 * (s_x + 0.5) / float(W) - 1.0
+        grid_y = 2.0 * (s_y + 0.5) / float(H) - 1.0
+        grid = torch.stack([grid_x, grid_y], dim=-1)
+        sampled = torch.nn.functional.grid_sample(
+            tenFlow, grid, mode='bilinear', padding_mode='border', align_corners=False
+        )
+        s_x = dst_x - sampled[:, 0, :, :]
+        s_y = dst_y - sampled[:, 1, :, :]
+    #end
+    return s_x, s_y
+
+
+def _grid_sample_pixel(s_x, s_y, H, W):
+    grid_x = 2.0 * (s_x + 0.5) / float(W) - 1.0
+    grid_y = 2.0 * (s_y + 0.5) / float(H) - 1.0
+    return torch.stack([grid_x, grid_y], dim=-1)
+
+
+def forwarp_mframe_mask_backward_approx(
+    tenIn1, tenFlow1, t1, tenIn2, tenFlow2, t2, tenMetric1=None, tenMetric2=None, inverse_iters=2
+):
+    """Gather / backward-style merge; aligns with shaders/m2m_intermediate_gles310.comp when inverse_iters matches."""
+    flow_num = tenFlow1.shape[0]
+    B_shape = tenIn1[0].shape
+    tenOut = tenIn1.new_zeros(B_shape)
+    tenNormalize = tenIn1.new_zeros(B_shape[0], 1, B_shape[2], B_shape[3])
+    for idx in range(flow_num):
+        im0_b = tenIn1[idx]
+        fl0 = tenFlow1[idx]
+        td0 = t1[idx]
+        m0_b = tenMetric1[idx]
+        im1_b = tenIn2[idx]
+        fl1 = tenFlow2[idx]
+        td1 = t2[idx]
+        m1_b = tenMetric2[idx]
+        H_, W_ = im0_b.shape[2], im0_b.shape[3]
+
+        sx0, sy0 = _invert_forward_flow_batched(fl0, inverse_iters)
+        grid0 = _grid_sample_pixel(sx0, sy0, H_, W_)
+        rgb0 = torch.nn.functional.grid_sample(
+            im0_b, grid0, mode='bilinear', padding_mode='border', align_corners=False
+        )
+        m0_s = torch.nn.functional.grid_sample(
+            m0_b, grid0, mode='bilinear', padding_mode='border', align_corners=False
+        )
+        m0_s = m0_s.clamp(-20.0, 20.0)
+        w0 = td0 * torch.exp(m0_s)
+
+        sx1, sy1 = _invert_forward_flow_batched(fl1, inverse_iters)
+        grid1 = _grid_sample_pixel(sx1, sy1, H_, W_)
+        rgb1 = torch.nn.functional.grid_sample(
+            im1_b, grid1, mode='bilinear', padding_mode='border', align_corners=False
+        )
+        m1_s = torch.nn.functional.grid_sample(
+            m1_b, grid1, mode='bilinear', padding_mode='border', align_corners=False
+        )
+        m1_s = m1_s.clamp(-20.0, 20.0)
+        w1 = td1 * torch.exp(m1_s)
+
+        tenOut = tenOut + rgb0 * w0 + rgb1 * w1
+        tenNormalize = tenNormalize + w0 + w1
+    #end
+
+    return tenOut / tenNormalize, tenNormalize < 0.00001
+#end
+
 ###################################################################
 
 c = 16
@@ -311,7 +392,7 @@ class M2M_PWC(torch.nn.Module):
         return self.tenParams
     #end
 
-    def forward(self, im0, im1, fltTimes=[0.5], ratio=None):
+    def forward(self, im0, im1, fltTimes=[0.5], ratio=None, warp_mode='softsplat', backward_inverse_iters=2):
         if ratio is None:
             ratio = self.ratio
         #end
@@ -395,7 +476,15 @@ class M2M_PWC(torch.nn.Module):
             t0 = t0.reshape(N_, self.branch, 1, 1, 1).permute(1,0,2,3,4)
             t1 = t1.reshape(N_, self.branch, 1, 1, 1).permute(1,0,2,3,4)
 
-            tenOutput, mask = forwarp_mframe_mask(im0, flow0, t1, im1, flow1, t0, metric0, metric1)
+            if warp_mode == 'softsplat':
+                tenOutput, mask = forwarp_mframe_mask(im0, flow0, t1, im1, flow1, t0, metric0, metric1)
+            elif warp_mode == 'backward_approx':
+                tenOutput, mask = forwarp_mframe_mask_backward_approx(
+                    im0, flow0, t1, im1, flow1, t0, metric0, metric1, inverse_iters=backward_inverse_iters
+                )
+            else:
+                raise ValueError("warp_mode must be 'softsplat' or 'backward_approx'")
+            #end
 
             tenOutput = tenOutput+mask*(t1.mean(0)*im0_o+t0.mean(0)*im1_o)
 

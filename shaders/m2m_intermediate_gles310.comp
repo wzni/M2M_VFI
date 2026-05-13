@@ -1,5 +1,14 @@
 #version 310 es
 
+// ========== 中文概要 ==========
+// 与 m2m_intermediate_fullscreen.vert + .frag 为同一算法；本文件为 GLES 3.1 **compute** 路径。
+// 本 shader：每个「中间帧输出像素」一条线程，用双线性采样从 im0/im1 取色（backward / gather），
+// 避免像 CUDA softsplat 那样对目标图做 atomic 累加（很多 GLES compute 不支持 float atomic）。
+// 代价：与 Python 的 forward splat 不完全等价，大运动、遮挡处误差会更明显。
+//
+// 功耗（移动侧）：反演迭代的次数 ≈ 每方向多读的 flow 纹理次数；默认 2 步省电，M2M_HIGH_QUALITY 为 4 步。
+// 纹理用 RGBA16F / RG16F 优于 32F；预览可降分辨率再放大。
+
 // Power / thermal notes (mobile):
 // - Texture bandwidth usually dominates here: each inverse-flow iteration is +1 flow sample
 //   per direction (~57% of flow fetches if you drop 4 -> 2 iterations).
@@ -14,13 +23,11 @@
 // fixed-point inverse of the forward flow fields defined on im0 / im1 grids, with the
 // same per-direction weighting as m2m.forwarp_mframe_mask (td * exp(metric)).
 //
-// Texture convention (match Train Python):
-//   u_flow0: displacement in PIXELS on im0 grid, taking im0(x,y) toward intermediate.
-//   u_flow1: same on im1 grid toward intermediate.
-//   u_metric0/1: already scaled like paramAlpha * photometric term (will be clamped &
-//                exp() inside shader like PyTorch).
-// Uniform u_t0: fltTime (intermediate time toward im1). u_t1 = 1 - u_t0 is applied
-//   to weights as in forwarp_mframe_mask(im0, flow0, t1, im1, flow1, t0, ...).
+// Texture convention（与 Train Python 变量对应，上传纹理时用「未乘时间」的原始双向流）：
+//   u_flow0: tenFwd（像素），在 shader 内再乘 u_t0(=fltTime) 得到 flow0 = tenFwd * fltTime，再参与反演 / splat 等价式。
+//   u_flow1: tenBwd（像素），在 shader 内再乘 u_t1(=1-fltTime) 得到 flow1 = tenBwd * (1-fltTime)。
+//   u_metric0/1: 与 paramAlpha * photometric term 一致（内部仍会 clamp 再 exp）。
+// Uniform u_t0: fltTime；权重仍与 forwarp 一致：im0 路 t1*exp(m0)，im1 路 t0*exp(m1)。
 
 // Flow inverse: fully unrolled (no for-loops). Default = 2 fixed-point steps (lower bandwidth);
 // compile with M2M_HIGH_QUALITY for 4 steps (large motion).
@@ -32,48 +39,64 @@ precision highp int;
 // GPU counter: time + estimated power if your driver exposes it).
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout(binding = 0) uniform sampler2D u_flow0;
-layout(binding = 1) uniform sampler2D u_flow1;
+layout(binding = 0) uniform sampler2D u_flow0; // RG：tenFwd（未乘 fltTime），像素位移
+layout(binding = 1) uniform sampler2D u_flow1; // RG：tenBwd（未乘 1-fltTime）
 layout(binding = 2) uniform sampler2D u_metric0;
 layout(binding = 3) uniform sampler2D u_metric1;
 layout(binding = 4) uniform sampler2D u_im0;
 layout(binding = 5) uniform sampler2D u_im1;
 
-// RGBA16F or RGBA32F recommended; size = intermediate frame resolution (same as H,W).
+// 输出：RGBA16F 推荐；尺寸 = 中间帧 W×H
 layout(rgba16f, binding = 6) writeonly uniform highp image2D u_out;
 
-layout(location = 0) uniform float u_t0; // fltTime in (0,1), same as Python
+layout(location = 0) uniform float u_t0; // 与 Python 中 fltTime 一致，中间时刻靠近 im1 的插值系数
 
 const float kEps = 1.0e-7;
 const float kMetricClamp = 20.0;
 
-// Fixed-point steps (unrolled): approximate src such that src + flow(src) == dst_pix.
-// textureLod(., 0) avoids implicit mip / derivative paths on some implementations.
+// 与 Python「先算 flow0 = tenFwd * t0」逐点一致：在 uv 处的中间时刻位移（像素）。
+// 注意：不能写「整张云纹理 flowTex *= t0」—— sampler 只读；要么每次 sample 后乘 t0（本文件），
+// 要么另开一遍 compute/RT 先写出整张 flow0 再绑给反演（那时 texture 里已是 flow0，这里 tMul 传 1）。
+vec2 flowAtIntermediate(sampler2D rawTenFwdOrBwd, vec2 uv, float tMul) {
+    return textureLod(rawTenFwdOrBwd, uv, 0.0).xy * tMul;
+}
+
+// ---------------------------------------------------------------------------
+// invertForwardFlow：对「中间时刻位移场」f_eff 做固定点反演（见 flowAtIntermediate）。
+//
+// 【前向流场含义】u_flow0 / u_flow1 上传的是 tenFwd / tenBwd。Python 里先得到
+//   flow0 = tenFwd * fltTime,  flow1 = tenBwd * (1-fltTime)，
+// 再拿 flow* 去做 splat。本 shader 不写整张 flow0 纹理时：在反演每一步用到位移的地方都调用
+//   flowAtIntermediate(raw, uv, fltTimeFactor)，与「已有一张 flow0 图再在 uv 上 sample」数学同义。
+// 源点投到中间帧：dst = s + f_eff(s)。迭代：s ← dstPix - f_eff(s)。
+// 从 s = dstPix 起步，多迭代几步会向真实原像靠近（与 Python forwarp_mframe_mask_backward_approx 同源思路）。
+//
+// 【参数】flowTex = 该路的 raw（tenFwd 或 tenBwd）；fltTimeFactor = 对该路乘的时间（t0 或 t1）。
 #ifdef M2M_HIGH_QUALITY
-vec2 invertForwardFlow(sampler2D flowTex, vec2 dstPix, vec2 invDims) {
+vec2 invertForwardFlow(sampler2D flowTex, vec2 dstPix, vec2 invDims, float fltTimeFactor) {
     vec2 s = dstPix;
     vec2 uv = (s + 0.5) * invDims;
-    vec2 f = textureLod(flowTex, uv, 0.0).xy;
+    vec2 f = flowAtIntermediate(flowTex, uv, fltTimeFactor);
     s = dstPix - f;
     uv = (s + 0.5) * invDims;
-    f = textureLod(flowTex, uv, 0.0).xy;
+    f = flowAtIntermediate(flowTex, uv, fltTimeFactor);
     s = dstPix - f;
     uv = (s + 0.5) * invDims;
-    f = textureLod(flowTex, uv, 0.0).xy;
+    f = flowAtIntermediate(flowTex, uv, fltTimeFactor);
     s = dstPix - f;
     uv = (s + 0.5) * invDims;
-    f = textureLod(flowTex, uv, 0.0).xy;
+    f = flowAtIntermediate(flowTex, uv, fltTimeFactor);
     s = dstPix - f;
     return s;
 }
 #else
-vec2 invertForwardFlow(sampler2D flowTex, vec2 dstPix, vec2 invDims) {
+vec2 invertForwardFlow(sampler2D flowTex, vec2 dstPix, vec2 invDims, float fltTimeFactor) {
     vec2 s = dstPix;
     vec2 uv = (s + 0.5) * invDims;
-    vec2 f = textureLod(flowTex, uv, 0.0).xy;
+    vec2 f = flowAtIntermediate(flowTex, uv, fltTimeFactor);
     s = dstPix - f;
     uv = (s + 0.5) * invDims;
-    f = textureLod(flowTex, uv, 0.0).xy;
+    f = flowAtIntermediate(flowTex, uv, fltTimeFactor);
     s = dstPix - f;
     return s;
 }
@@ -86,15 +109,19 @@ void main() {
         return;
     }
 
+    // u_t0 对齐 Python 的 fltTime；t1=1-t0；权重形式对齐 forwarp_mframe_mask：im0 路用 t1*exp(m0)，im1 路用 t0*exp(m1)
     float t0 = u_t0;
     float t1 = 1.0 - u_t0;
     vec2 invDims = 1.0 / vec2(float(sz.x), float(sz.y));
+    // 当前线程负责「中间帧」上的一个像素（像素坐标，原点在左上角、x 右 y 下 的常见图坐标，需与上传纹理约定一致）
     vec2 dstPix = vec2(gid);
 
-    vec2 src0 = invertForwardFlow(u_flow0, dstPix, invDims);
+    // 与 Python「先 flow0=tenFwd*t0、flow1=tenBwd*t1 再反演」一致：f_eff 由 flowAtIntermediate 在
+    // 当前迭代的 uv 上现算（无法整图改写 sampler）。
+    vec2 src0 = invertForwardFlow(u_flow0, dstPix, invDims, t0);
     vec2 uv0 = (src0 + 0.5) * invDims;
 
-    vec2 src1 = invertForwardFlow(u_flow1, dstPix, invDims);
+    vec2 src1 = invertForwardFlow(u_flow1, dstPix, invDims, t1);
     vec2 uv1 = (src1 + 0.5) * invDims;
 
     vec3 rgb0 = textureLod(u_im0, uv0, 0.0).rgb;
@@ -111,7 +138,7 @@ void main() {
     float den = w0 + w1;
     vec3 color;
     if (den < kEps) {
-        // Match Python hole fill: mask * (t1*im0 + t0*im1) at same output pixel.
+        // 权重和过小：对齐 Python mask 填洞 —— 在同一输出像素中心对两帧做 t1、 t0 线性混合
         vec2 uvMid = (dstPix + 0.5) * invDims;
         color = t1 * textureLod(u_im0, uvMid, 0.0).rgb + t0 * textureLod(u_im1, uvMid, 0.0).rgb;
     } else {

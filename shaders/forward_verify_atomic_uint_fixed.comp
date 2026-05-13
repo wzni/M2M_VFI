@@ -1,0 +1,37 @@
+#version 310 es
+
+// -----------------------------------------------------------------------------
+// Step 0b — 原生 uint atomicAdd（建议作为链路通不通的第一验证）
+//
+// 所有 gid 落入 [0, u_in_size) 的线程对同一计数器按固定点数累加，
+// GLES 自带的 uint atomic 通常非常稳。
+//
+// 验收：dispatch 后 glMemoryBarrier(GL_SHADER_STORAGE_BUFFER_BIT) + glFinish，
+// CPU map 读出 counter，应当等于：(参与线程数 * HALF_FIXED)。
+//
+// 若仍 interrupt：多半是 SSBO / binding / 缓冲区大小≠ std430 layout、或 warmup 超时
+// （例如其它地方有更慢 shader）。
+// -----------------------------------------------------------------------------
+
+precision highp float;
+precision highp int;
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(location = 0) uniform ivec2 u_in_size;
+
+layout(std430, binding = 7) buffer UintAtomicBuffer {
+    uint counter;
+};
+
+// 定点：0.5 -> 32768 （Q16）；累加结果为整数，CPU 除以 65536.f 可得 float sum
+const uint HALF_FIXED = 32768u;
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= u_in_size.x || gid.y >= u_in_size.y) {
+        return;
+    }
+
+    atomicAdd(counter, HALF_FIXED);
+}
